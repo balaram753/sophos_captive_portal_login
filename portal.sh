@@ -42,6 +42,7 @@ METHOD=$(printf '%s' "${PORTAL_METHOD:-${METHOD:-${CAPTIVE_METHOD:-POST}}}" | tr
 USER_FIELD=${PORTAL_USER_FIELD:-${USER_FIELD:-${CAPTIVE_USER_FIELD:-username}}}
 PASS_FIELD=${PORTAL_PASS_FIELD:-${PASS_FIELD:-${CAPTIVE_PASS_FIELD:-password}}}
 EXTRA=${PORTAL_EXTRA:-${EXTRA:-${CAPTIVE_EXTRA:-}}}
+HIDDEN=
 PORTAL_URL=${PORTAL_PORTAL_URL:-${PORTAL_URL:-${CAPTIVE_PORTAL_URL:-}}}
 WAIT=${PORTAL_WAIT:-${WAIT:-18}}
 MAX_TIME=${PORTAL_MAX_TIME:-${MAX_TIME:-8}}
@@ -69,13 +70,22 @@ log() {
 }
 
 http_code() {
-    curl -sS -o /dev/null -w '%{http_code}' --max-time "$MAX_TIME" "$1" 2>/dev/null || echo 000
+    # -k: campus portals commonly use a self-signed certificate.
+    curl -k -sS -o /dev/null -w '%{http_code}' --max-time "$MAX_TIME" "$1" 2>/dev/null || echo 000
 }
 
 online() { [ "$(http_code "$CHECK_URL")" = "$OK_CODE" ]; }
 
 portal_from_redirect() {
-    curl -sSI --max-time "$MAX_TIME" "$CHECK_URL" 2>/dev/null |
+    # Some portals redirect with JavaScript, not only a Location header.
+    # No -L here: we need the redirect page body itself.
+    body=$(curl -k -sS --max-time "$MAX_TIME" "$CHECK_URL" 2>/dev/null || true)
+    for pat in 'window[.]location *= *"([^"]+)"' "window[.]location *= *'([^']+)'" \
+               'window[.]location[.]href *= *"([^"]+)"' "window[.]location[.]href *= *'([^']+)'"; do
+        u=$(printf '%s' "$body" | sed -E -n "s/.*$pat.*/\1/p" | head -n 1)
+        if [ -n "$u" ]; then printf '%s\n' "$u"; return 0; fi
+    done
+    curl -k -sSI --max-time "$MAX_TIME" "$CHECK_URL" 2>/dev/null |
         tr -d '\r' | awk 'tolower($1)=="location:" {print $2}' | tail -n 1
 }
 
@@ -94,7 +104,7 @@ open_browser() {
 discover_form() {
     command -v python3 >/dev/null 2>&1 || return 1
     python3 - "$1" 2>>"$LOG_FILE" <<'PY'
-import sys, urllib.request, urllib.parse, shlex
+import sys, urllib.request, urllib.parse, shlex, ssl
 from html.parser import HTMLParser
 
 url = sys.argv[1]
@@ -114,7 +124,7 @@ class FormParser(HTMLParser):
         elif self.cur is not None and tag.lower() == 'input':
             name = a.get('name')
             if name:
-                self.cur['fields'][name] = (a.get('type') or 'text').lower()
+                self.cur['fields'][name] = ((a.get('type') or 'text').lower(), a.get('value', ''))
 
     def handle_endtag(self, tag):
         if tag.lower() == 'form' and self.cur is not None:
@@ -123,7 +133,8 @@ class FormParser(HTMLParser):
 
 try:
     req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-    html = urllib.request.urlopen(req, timeout=8).read().decode('utf-8', 'ignore')
+    ctx = ssl._create_unverified_context()
+    html = urllib.request.urlopen(req, timeout=8, context=ctx).read().decode('utf-8', 'ignore')
 except Exception as exc:
     sys.stderr.write('form fetch failed: %s\n' % exc)
     sys.exit(1)
@@ -132,10 +143,10 @@ p = FormParser()
 p.feed(html)
 best = None
 for form in p.forms:
-    users = [n for n, t in form['fields'].items()
+    users = [n for n, (t, v) in form['fields'].items()
              if t in ('text', 'email', 'tel') or
              any(k in n.lower() for k in ('user', 'email', 'login', 'id'))]
-    passes = [n for n, t in form['fields'].items()
+    passes = [n for n, (t, v) in form['fields'].items()
               if t == 'password' or 'pass' in n.lower()]
     if users and passes:
         best = (form, users[0], passes[0])
@@ -145,10 +156,12 @@ if best is None:
 
 form, user_field, pass_field = best
 action = urllib.parse.urljoin(url, form['action'])
+hidden = [(n, v) for n, (t, v) in form['fields'].items() if t == 'hidden']
 print('LOGIN_URL=' + shlex.quote(action))
 print('METHOD=' + shlex.quote(form['method']))
 print('USER_FIELD=' + shlex.quote(user_field))
 print('PASS_FIELD=' + shlex.quote(pass_field))
+print('HIDDEN=' + shlex.quote(urllib.parse.urlencode(hidden)))
 PY
 }
 
@@ -164,6 +177,7 @@ try_account() {
     set -- -sS -L --max-time "$MAX_TIME" -c "$COOKIE_JAR" -b "$COOKIE_JAR"
     [ "$METHOD" = "GET" ] && set -- "$@" -G
     set -- "$@" --data-urlencode "$USER_FIELD=$u" --data-urlencode "$PASS_FIELD=$p"
+    [ -n "$HIDDEN" ] && set -- "$@" --data "$HIDDEN"
     [ -n "$EXTRA" ] && set -- "$@" --data "$EXTRA"
     set -- "$@" "$LOGIN_URL"
     curl "$@" >/dev/null 2>>"$LOG_FILE" || true
@@ -266,18 +280,27 @@ if [ -z "$LOGIN_URL" ]; then
     exit 1
 fi
 
-if [ -z "$CRED" ]; then
-    echo "No credentials file found. Run: $0 --init" >&2
+# Global variables win; credentials file is only a fallback.
+u1=${PORTAL_USER:-${PORTAL_USERNAME:-${WIFI_USERNAME:-$(getval USER "${CRED:-}")}}}
+p1=${PORTAL_PASS:-${PORTAL_PASSWORD:-${WIFI_PASSWORD:-$(getval PASS "${CRED:-}")}}}
+u2=${PORTAL_USER2:-${PORTAL_USERNAME2:-${WIFI_USERNAME2:-$(getval USER2 "${CRED:-}")}}}
+p2=${PORTAL_PASS2:-${PORTAL_PASSWORD2:-${WIFI_PASSWORD2:-$(getval PASS2 "${CRED:-}")}}}
+u3=${PORTAL_USER3:-${PORTAL_USERNAME3:-${WIFI_USERNAME3:-$(getval USER3 "${CRED:-}")}}}
+p3=${PORTAL_PASS3:-${PORTAL_PASSWORD3:-${WIFI_PASSWORD3:-$(getval PASS3 "${CRED:-}")}}}
+uf=${PORTAL_FALLBACK_USER:-$(getval FALLBACK_USER "${CRED:-}")}
+pf=${PORTAL_FALLBACK_PASS:-$(getval FALLBACK_PASS "${CRED:-}")}
+
+if [ -z "$u1$p1$u2$p2$u3$p3$uf$pf" ]; then
+    echo "No credentials found. Set global variables, e.g.:" >&2
+    echo "  export PORTAL_USER='your_id' PORTAL_PASS='your_pass'" >&2
+    echo "or run: $0 --init" >&2
     exit 2
 fi
 
-u1=${PORTAL_USER:-$(getval USER "$CRED")}
-p1=${PORTAL_PASS:-$(getval PASS "$CRED")}
-
 if try_account "$u1" "$p1"; then exit 0; fi
-if try_account "$(getval USER2 "$CRED")" "$(getval PASS2 "$CRED")"; then exit 0; fi
-if try_account "$(getval USER3 "$CRED")" "$(getval PASS3 "$CRED")"; then exit 0; fi
-if try_account "$(getval FALLBACK_USER "$CRED")" "$(getval FALLBACK_PASS "$CRED")"; then exit 0; fi
+if try_account "$u2" "$p2"; then exit 0; fi
+if try_account "$u3" "$p3"; then exit 0; fi
+if try_account "$uf" "$pf"; then exit 0; fi
 
 msg="All portal accounts failed. Check LOGIN_URL, field names and credentials."
 echo "$msg" >&2

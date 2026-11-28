@@ -1,8 +1,8 @@
 # Captive Portal Login — portable scripts
 
 Two standalone scripts. **No portal URL or password is hardcoded** — both read
-external config/credential files, so the same files work for every member and
-every device.
+credentials from global environment variables first, then external files, so the
+same files work for every member and every device.
 
 | File | Platform |
 |---|---|
@@ -31,6 +31,30 @@ Double-click `portal.bat`, or:
 portal.bat --init
 portal.bat
 ```
+
+### Use global variables (recommended on Windows)
+
+Set once in **Command Prompt**, then **close and reopen CMD** (or log out/in):
+
+```bat
+setx PORTAL_USER "your_roll_number"
+setx PORTAL_PASS "your_password"
+```
+
+Optional extra accounts:
+
+```bat
+setx PORTAL_USER2 "second_id"
+setx PORTAL_PASS2 "second_password"
+setx PORTAL_USER3 "third_id"
+setx PORTAL_PASS3 "third_password"
+```
+
+Aliases also accepted: `PORTAL_USERNAME`/`PORTAL_PASSWORD`,
+`WIFI_USERNAME`/`WIFI_PASSWORD` (and `...2`, `...3`).
+
+Global variables take priority over the `credentials` file, so you do not need
+to keep a plaintext credentials file beside the script.
 
 ---
 
@@ -91,17 +115,24 @@ Legacy names `FALLBACK_USER` / `FALLBACK_PASS` are also supported.
 
 Environment overrides (both): `PORTAL_CHECK_URL`, `PORTAL_OK_CODE`,
 `PORTAL_LOGIN_URL`, `PORTAL_METHOD`, `PORTAL_USER_FIELD`, `PORTAL_PASS_FIELD`,
-`PORTAL_EXTRA`, `PORTAL_PORTAL_URL`, `PORTAL_WAIT`, `PORTAL_USER`, `PORTAL_PASS`.
+`PORTAL_EXTRA`, `PORTAL_PORTAL_URL`, `PORTAL_WAIT`.
+
+Credential variables: `PORTAL_USER`/`PORTAL_PASS`, `PORTAL_USER2`/`PORTAL_PASS2`,
+`PORTAL_USER3`/`PORTAL_PASS3`, `PORTAL_FALLBACK_USER`/`PORTAL_FALLBACK_PASS`
+(aliases: `PORTAL_USERNAME`, `WIFI_USERNAME`, etc.).
 
 ---
 
 ## Auto-discovery behaviour
 
 1. Ask `CHECK_URL`; HTTP `OK_CODE` (default 204) = already online.
-2. Otherwise read the `Location:` redirect to find the portal page.
+2. Otherwise find the portal page from a `Location:` header **or** a JavaScript /
+   meta-refresh redirect (`window.location="..."`) — many campus portals use JS.
 3. Fetch that page and locate the `<form>` with a username + password field.
    - `portal.sh` uses Python stdlib; `portal.bat` uses .NET regex.
-4. POST/GET credentials with a cookie jar, then re-check until online.
+4. Submit the username, password **and every hidden field** (for example
+   `magic`, `4Tredir`). Self-signed HTTPS portal certificates are tolerated.
+5. Re-check until online.
 
 If step 3 fails, the script opens the portal in a browser so you can log in
 manually. Set `LOGIN_URL` explicitly to skip discovery.
