@@ -43,7 +43,18 @@ USER_FIELD=${PORTAL_USER_FIELD:-${USER_FIELD:-${CAPTIVE_USER_FIELD:-username}}}
 PASS_FIELD=${PORTAL_PASS_FIELD:-${PASS_FIELD:-${CAPTIVE_PASS_FIELD:-password}}}
 EXTRA=${PORTAL_EXTRA:-${EXTRA:-${CAPTIVE_EXTRA:-}}}
 HIDDEN=
+BACKEND=${PORTAL_BACKEND:-${BACKEND:-${CAPTIVE_BACKEND:-auto}}}
+PRODUCT_TYPE=${PORTAL_PRODUCT_TYPE:-${PRODUCT_TYPE:-${CAPTIVE_PRODUCT_TYPE:-2}}}
+ACK_URL=${PORTAL_ACK_URL:-${ACK_URL:-${CAPTIVE_ACK_URL:-}}}
+LOGOUT_URL=${PORTAL_LOGOUT_URL:-${LOGOUT_URL:-${CAPTIVE_LOGOUT_URL:-}}}
 PORTAL_URL=${PORTAL_PORTAL_URL:-${PORTAL_URL:-${CAPTIVE_PORTAL_URL:-}}}
+
+# Cyberoam/Sophos portals expose login.xml instead of a normal HTML form.
+if [ "$BACKEND" = auto ]; then
+    case "$(printf '%s' "$LOGIN_URL" | tr '[:upper:]' '[:lower:]')" in
+        *login.xml*|*cyberoam*) BACKEND=cyberoam ;;
+    esac
+fi
 WAIT=${PORTAL_WAIT:-${WAIT:-18}}
 MAX_TIME=${PORTAL_MAX_TIME:-${MAX_TIME:-8}}
 BROWSER=${PORTAL_BROWSER:-${BROWSER:-}}
@@ -75,6 +86,57 @@ http_code() {
 }
 
 online() { [ "$(http_code "$CHECK_URL")" = "$OK_CODE" ]; }
+
+epoch_ms() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import time; print(int(time.time()*1000))'
+    else
+        printf '%s000' "$(date +%s)"
+    fi
+}
+
+# Cyberoam/Sophos AJAX API: mode=191 login, 192 keep-alive ack, 193 logout.
+cyberoam_login() {
+    u=$1
+    p=$2
+    [ -n "$u" ] && [ -n "$p" ] || return 1
+    [ -n "$LOGIN_URL" ] || return 1
+    log "cyberoam login attempt: $u"
+
+    resp=$(curl -k -sS --max-time "$MAX_TIME" \
+        --data-urlencode "mode=191" \
+        --data-urlencode "username=$u" \
+        --data-urlencode "password=$p" \
+        --data-urlencode "a=$(epoch_ms)" \
+        --data-urlencode "producttype=$PRODUCT_TYPE" \
+        "$LOGIN_URL" 2>>"$LOG_FILE" || true)
+
+    case "$resp" in
+        *Invalid*|*invalid*|*max*limit*|*over*limit*)
+            log "cyberoam rejected $(printf '%s' "$resp" | tr -d '\n' | cut -c1-120)"
+            return 1 ;;
+    esac
+
+    if [ -n "$ACK_URL" ]; then
+        curl -k -sS --max-time "$MAX_TIME" \
+            --data-urlencode "mode=192" \
+            --data-urlencode "username=$u" \
+            "$ACK_URL" >/dev/null 2>>"$LOG_FILE" || true
+    fi
+
+    n=0
+    while [ "$n" -lt "$WAIT" ]; do
+        sleep 3
+        if online; then
+            log "success: $u"
+            echo "Online — logged in as $u."
+            return 0
+        fi
+        n=$((n + 3))
+    done
+    log "failed: $u"
+    return 1
+}
 
 portal_from_redirect() {
     # Some portals redirect with JavaScript, not only a Location header.
@@ -209,6 +271,13 @@ OK_CODE=204
 # PASS_FIELD=password
 # EXTRA=button%3DLogin                # must be URL-encoded
 # PORTAL_URL=http://10.0.0.1/         # fallback portal page
+# BACKEND=auto                        # auto | form | cyberoam
+# For Cyberoam/Sophos (login.xml), set:
+# BACKEND=cyberoam
+# LOGIN_URL=https://portal.example/login.xml
+# ACK_URL=https://portal.example/live
+# LOGOUT_URL=https://portal.example/logout.xml
+# PRODUCT_TYPE=2
 EOF
     [ -e "$CRD" ] || cat > "$CRD" <<'EOF'
 # portal.sh credentials — chmod 600 recommended. Add more accounts with USER2/PASS2 etc.
@@ -243,6 +312,7 @@ case "${1:-}" in
     -h|--help)
         echo "Usage: $0 [--verify|--open|--init|--help]"
         echo "Config: ${CONF:-none found}   Credentials: ${CRED:-none found}"
+        echo "Backend: $BACKEND   Login URL: ${LOGIN_URL:-auto-discover}"
         exit 0
         ;;
     "")
@@ -265,7 +335,13 @@ echo "Captive portal detected (HTTP $code)."
 [ -n "$PORTAL_URL" ] || PORTAL_URL=$(portal_from_redirect || true)
 [ -n "$PORTAL_URL" ] || PORTAL_URL=http://neverssl.com/
 
-if [ -z "$LOGIN_URL" ]; then
+if [ "$BACKEND" = cyberoam ]; then
+    if [ -z "$LOGIN_URL" ]; then
+        echo "BACKEND=cyberoam needs LOGIN_URL (e.g. .../login.xml) in config." >&2
+        exit 2
+    fi
+    echo "Using Cyberoam/Sophos login API: $LOGIN_URL"
+elif [ -z "$LOGIN_URL" ]; then
     cfg=$(discover_form "$PORTAL_URL") || cfg=""
     if [ -n "$cfg" ]; then
         eval "$cfg"
@@ -273,7 +349,7 @@ if [ -z "$LOGIN_URL" ]; then
     fi
 fi
 
-if [ -z "$LOGIN_URL" ]; then
+if [ "$BACKEND" != cyberoam ] && [ -z "$LOGIN_URL" ]; then
     echo "Could not discover a login form. Opening $PORTAL_URL in a browser."
     log "form discovery failed; opened browser"
     open_browser "$PORTAL_URL"
@@ -297,10 +373,16 @@ if [ -z "$u1$p1$u2$p2$u3$p3$uf$pf" ]; then
     exit 2
 fi
 
-if try_account "$u1" "$p1"; then exit 0; fi
-if try_account "$u2" "$p2"; then exit 0; fi
-if try_account "$u3" "$p3"; then exit 0; fi
-if try_account "$uf" "$pf"; then exit 0; fi
+if [ "$BACKEND" = cyberoam ]; then
+    TRY_FN=cyberoam_login
+else
+    TRY_FN=try_account
+fi
+
+if "$TRY_FN" "$u1" "$p1"; then exit 0; fi
+if "$TRY_FN" "$u2" "$p2"; then exit 0; fi
+if "$TRY_FN" "$u3" "$p3"; then exit 0; fi
+if "$TRY_FN" "$uf" "$pf"; then exit 0; fi
 
 msg="All portal accounts failed. Check LOGIN_URL, field names and credentials."
 echo "$msg" >&2

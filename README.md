@@ -82,7 +82,27 @@ OK_CODE=204
 # EXTRA=button%3DLogin                # must be URL-encoded
 # PORTAL_URL=http://10.0.0.1/         # fallback page
 # WAIT=18
+
+# Cyberoam / Sophos portals (login.xml API):
+# BACKEND=cyberoam
+# LOGIN_URL=https://portal.example/login.xml
+# ACK_URL=https://portal.example/live
+# LOGOUT_URL=https://portal.example/logout.xml
+# PRODUCT_TYPE=2
 ```
+
+### Cyberoam / Sophos (no browser)
+
+For portals that load `httpclient.html` and use `cyberoamAjax.js`, set
+`BACKEND=cyberoam` and point `LOGIN_URL` at `login.xml`. The script then posts:
+
+```
+mode=191&username=<user>&password=<pass>&a=<epoch_ms>&producttype=2
+```
+
+followed by `mode=192` to `/live` (keep-alive). No HTML form discovery and no
+browser are used. `BACKEND=auto` detects this automatically when `LOGIN_URL`
+contains `login.xml`.
 
 ## Credentials file (`credentials`, keep chmod 600)
 
@@ -115,7 +135,8 @@ Legacy names `FALLBACK_USER` / `FALLBACK_PASS` are also supported.
 
 Environment overrides (both): `PORTAL_CHECK_URL`, `PORTAL_OK_CODE`,
 `PORTAL_LOGIN_URL`, `PORTAL_METHOD`, `PORTAL_USER_FIELD`, `PORTAL_PASS_FIELD`,
-`PORTAL_EXTRA`, `PORTAL_PORTAL_URL`, `PORTAL_WAIT`.
+`PORTAL_EXTRA`, `PORTAL_PORTAL_URL`, `PORTAL_WAIT`, `PORTAL_BACKEND`,
+`PORTAL_PRODUCT_TYPE`, `PORTAL_ACK_URL`, `PORTAL_LOGOUT_URL`.
 
 Credential variables: `PORTAL_USER`/`PORTAL_PASS`, `PORTAL_USER2`/`PORTAL_PASS2`,
 `PORTAL_USER3`/`PORTAL_PASS3`, `PORTAL_FALLBACK_USER`/`PORTAL_FALLBACK_PASS`
@@ -135,7 +156,8 @@ Credential variables: `PORTAL_USER`/`PORTAL_PASS`, `PORTAL_USER2`/`PORTAL_PASS2`
 5. Re-check until online.
 
 If step 3 fails, the script opens the portal in a browser so you can log in
-manually. Set `LOGIN_URL` explicitly to skip discovery.
+manually. With `BACKEND=cyberoam` it never opens a browser — it calls the
+`login.xml` API directly. Set `LOGIN_URL` explicitly to skip discovery.
 
 ---
 

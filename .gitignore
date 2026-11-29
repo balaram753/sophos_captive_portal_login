@@ -1,0 +1,4 @@
+# Local config and credentials — never commit
+portal.conf
+credentials
+wifi.csv

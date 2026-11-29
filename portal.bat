@@ -107,6 +107,13 @@ $passField = GetOpt 'PASS_FIELD' 'password'
 $extra     = GetOpt 'EXTRA' ''
 $portalUrl = GetOpt 'PORTAL_URL' ''
 $wait      = [int](GetOpt 'WAIT' '18')
+$backend   = (GetOpt 'BACKEND' 'auto').ToLower()
+$productType = GetOpt 'PRODUCT_TYPE' '2'
+$ackUrl    = GetOpt 'ACK_URL' ''
+$logoutUrl = GetOpt 'LOGOUT_URL' ''
+
+# Cyberoam/Sophos portals expose login.xml instead of a normal HTML form.
+if ($backend -eq 'auto' -and $loginUrl -match 'login\.xml|cyberoam') { $backend = 'cyberoam' }
 
 $curlCmd = Get-Command curl.exe -ErrorAction SilentlyContinue
 $curl = $null
@@ -265,6 +272,51 @@ function Try-Login([string]$user, [string]$pass, [hashtable]$hidden) {
     return $false
 }
 
+function Try-Cyberoam([string]$user, [string]$pass) {
+    if ([string]::IsNullOrWhiteSpace($user) -or [string]::IsNullOrWhiteSpace($pass)) { return $false }
+    if ([string]::IsNullOrWhiteSpace($loginUrl)) { return $false }
+
+    $epoch = [int64]([datetime]::UtcNow - [datetime]'1970-01-01').TotalMilliseconds
+    $resp = ''
+    try {
+        if ($curl) {
+            $a = @('-k','-sS','--max-time','15',
+                   '--data-urlencode','mode=191',
+                   '--data-urlencode',"username=$user",
+                   '--data-urlencode',"password=$pass",
+                   '--data-urlencode',"a=$epoch",
+                   '--data-urlencode',"producttype=$productType",
+                   $loginUrl)
+            $resp = (& $curl @a 2>$null | Out-String)
+        } else {
+            $body = @{ mode = '191'; username = $user; password = $pass; a = $epoch; producttype = $productType }
+            $r = Invoke-WebRequest -UseBasicParsing -Uri $loginUrl -Method POST -Body $body -TimeoutSec 15
+            $resp = [string]$r.Content
+        }
+    } catch { return $false }
+
+    if ($resp -match 'Invalid|max\s*limit|over\s*limit') { return $false }
+
+    # mode=192 keeps the Cyberoam session alive after login.
+    if (-not [string]::IsNullOrWhiteSpace($ackUrl)) {
+        try {
+            if ($curl) {
+                & $curl -k -sS --max-time 15 --data-urlencode 'mode=192' --data-urlencode "username=$user" $ackUrl | Out-Null
+            } else {
+                Invoke-WebRequest -UseBasicParsing -Uri $ackUrl -Method POST -Body @{ mode = '192'; username = $user } -TimeoutSec 15 | Out-Null
+            }
+        } catch {}
+    }
+
+    $n = 0
+    while ($n -lt $wait) {
+        Start-Sleep -Seconds 3
+        if (Test-Online) { return $true }
+        $n += 3
+    }
+    return $false
+}
+
 if ($helpOnly) {
     Write-Host "Usage: portal.bat [--verify|--open|--init|--help]"
     Write-Host "Config:  $($confPaths | Where-Object { Test-Path $_ } | Select-Object -First 1)"
@@ -272,6 +324,7 @@ if ($helpOnly) {
     Write-Host "Global variables (override files): PORTAL_USER / PORTAL_PASS"
     Write-Host "Aliases: PORTAL_USERNAME / PORTAL_PASSWORD, WIFI_USERNAME / WIFI_PASSWORD"
     Write-Host "More:    PORTAL_USER2 / PORTAL_PASS2, PORTAL_USER3 / PORTAL_PASS3"
+    Write-Host "Backend: PORTAL_BACKEND=auto|form|cyberoam, PORTAL_LOGIN_URL, PORTAL_ACK_URL"
     Write-Host "Set once: setx PORTAL_USER ""your_id""  then  setx PORTAL_PASS ""your_pass"""
     exit 0
 }
@@ -289,7 +342,14 @@ if ($initOnly) {
             '# USER_FIELD=username',
             '# PASS_FIELD=password',
             '# EXTRA=button%3DLogin',
-            '# PORTAL_URL=http://10.0.0.1/'
+            '# PORTAL_URL=http://10.0.0.1/',
+            '# BACKEND=auto',
+            '# For Cyberoam/Sophos (login.xml):',
+            '# BACKEND=cyberoam',
+            '# LOGIN_URL=https://portal.example/login.xml',
+            '# ACK_URL=https://portal.example/live',
+            '# LOGOUT_URL=https://portal.example/logout.xml',
+            '# PRODUCT_TYPE=2'
         ) | Set-Content -LiteralPath $cfgPath
     }
     if (-not (Test-Path -LiteralPath $crdPath)) {
@@ -325,7 +385,13 @@ if ($openOnly) {
 }
 
 $hiddenFields = @{}
-if (-not $loginUrl) {
+if ($backend -eq 'cyberoam') {
+    if ([string]::IsNullOrWhiteSpace($loginUrl)) {
+        Write-Host "BACKEND=cyberoam needs LOGIN_URL (e.g. .../login.xml) in config."
+        exit 2
+    }
+    Write-Host "Using Cyberoam/Sophos login API: $loginUrl"
+} elseif (-not $loginUrl) {
     $form = Discover-Form $portalUrl
     if ($form) {
         $loginUrl  = $form.url
@@ -340,7 +406,7 @@ if (-not $loginUrl) {
     }
 }
 
-if (-not $loginUrl) {
+if ($backend -ne 'cyberoam' -and [string]::IsNullOrWhiteSpace($loginUrl)) {
     Write-Host "Could not discover form. Opening $portalUrl in your browser."
     Start-Process $portalUrl
     exit 1
@@ -352,13 +418,15 @@ $accounts += ,@((GetCred 'USER2' @('PORTAL_USER2','PORTAL_USERNAME2','WIFI_USERN
 $accounts += ,@((GetCred 'USER3' @('PORTAL_USER3','PORTAL_USERNAME3','WIFI_USERNAME3')), (GetCred 'PASS3' @('PORTAL_PASS3','PORTAL_PASSWORD3','WIFI_PASSWORD3')))
 $accounts += ,@((GetCred 'FALLBACK_USER' @('PORTAL_FALLBACK_USER')), (GetCred 'FALLBACK_PASS' @('PORTAL_FALLBACK_PASS')))
 
+if ($backend -eq 'cyberoam') { $loginFn = 'Try-Cyberoam' } else { $loginFn = 'Try-Login' }
+
 $usedAny = $false
 foreach ($acct in $accounts) {
     $user = [string]$acct[0]
     $pass = [string]$acct[1]
     if ([string]::IsNullOrWhiteSpace($user) -or [string]::IsNullOrWhiteSpace($pass)) { continue }
     $usedAny = $true
-    if (Try-Login $user $pass $hiddenFields) {
+    if (& $loginFn $user $pass $hiddenFields) {
         Write-Host "Online - logged in as $user."
         exit 0
     }
